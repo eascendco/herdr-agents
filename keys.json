@@ -1,0 +1,6 @@
+{
+  "layout:eascend-agents": {
+    "cmd-shift-t": "ea-tabs.fold",
+    "cmd-k": "mod.open:ea-jump"
+  }
+}
