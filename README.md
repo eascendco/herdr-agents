@@ -38,7 +38,7 @@ The flow:
 
 - You start the planner in a project folder: `claude --agent planner`. It plans and delegates. It never edits files, runs builds or commits.
 - The planner, or a master session, starts a role agent for one job: `hc run --bg --name <name> --cwd <folder> <role> "<task>"`.
-- The role agent works inside its limits (for example, write files only, or commit locally but never push) and reports with `hc send <address> "<summary>"`.
+- The role agent works inside its limits (for example, write files only, or commit only when its task says so and never push) and reports with `hc send <address> "<summary>"`.
 - Pushing, deploying and publishing stay with you. Every template says so.
 
 The templates here are the ones this setup uses: `planner`, plus `eascend-marketing`, `eascend-notion`, `eascend-researcher`, `eascend-secondshift`, `eascend-vizamp` and `eascend-web`. Rename the roles and folders to fit your work.
