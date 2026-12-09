@@ -11,7 +11,7 @@
 // Built on Herdr's shipped `tabs` mod (Apache-2.0).
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { spaces, panes, agents, run, hc, exec, home, readTextFile, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand } from "herdr";
+import { spaces, panes, agents, terminals, run, hc, exec, home, readTextFile, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand, props } from "herdr";
 
 const DIR = "mods/ea-tabs";
 const TALL = 128, SHORT = 42;
@@ -78,7 +78,7 @@ export function describe(c) {
 
 // Task, last reply, model and context out of a transcript's tail. Pure.
 export function readTail(text) {
-  const out = { task: null, prompt: null, last: null, model: null, modelAt: null, tokens: null, now: null, nowAt: null };
+  const out = { task: null, prompt: null, ask: null, last: null, model: null, modelAt: null, tokens: null, now: null, nowAt: null };
   const touched = new Map(); // path -> { path, kind, at }, newest last
   // Claude's own subagents (Agent tool): started by a tool_use, ended by its tool_result, or for one
   // in the background (result "async_launched") by a <task-notification> naming its tool-use id.
@@ -106,7 +106,11 @@ export function readTail(text) {
       }
     }
     if (j.type === "ai-title" && j.aiTitle) out.task = j.aiTitle;
-    else if (j.type === "last-prompt" && j.lastPrompt) out.prompt = j.lastPrompt;
+    else if (j.type === "last-prompt" && j.lastPrompt) {
+      out.prompt = j.lastPrompt;
+      // The latest prompt with some substance ("yes", "go ahead" keep the one before).
+      if (oneLine(j.lastPrompt).split(" ").length >= 4) out.ask = j.lastPrompt;
+    }
     else if (j.type === "assistant" && !j.isSidechain) {
       const m = j.message ?? {};
       if (m.model && !m.model.startsWith("<")) { out.model = m.model; out.modelAt = when(j); }
@@ -230,7 +234,7 @@ export default class Tabs extends View {
     const t = readTail(r.stdout);
     const subs = mergeSubs(t.subs, await this.subagentFiles(path));
     const conf = this.conf[address] ?? {};
-    return { task: t.task ?? (t.prompt ? oneLine(t.prompt).slice(0, 80) : null), last: t.last, model: pickModel(t, conf.model, sess.startedAt), effort: conf.effort ?? null, tokens: t.tokens, subs, now: t.now, nowAt: t.nowAt, touched: t.touched };
+    return { task: t.task ?? (t.prompt ? oneLine(t.prompt).slice(0, 80) : null), last: t.last, model: pickModel(t, conf.model, sess.startedAt), effort: conf.effort ?? null, tokens: t.tokens, subs, now: t.now, nowAt: t.nowAt, touched: t.touched, ask: t.ask ? oneLine(t.ask).slice(0, 80) : null };
   }
 
   // The model and effort a Claude tab was started with: --model/--effort, else the --agent
@@ -348,8 +352,71 @@ export default class Tabs extends View {
       .when(st === "blocked" || st === "done", (el) => el.child(div().size(6).rounded(3).bg(t[st])));
   }
 
+  // eascend-mix layout (props.variant "mix"): one 48 px row of pills, the model chip only on the
+  // shown tab and the planner, and on the right a tool switch for the side panel's stack
+  // (Agents, Tasks, Deck, Files, Git). The other layout never passes the variant.
+  mix(t) {
+    const space = spaces().find((p) => p.active);
+    const shown = space?.tabs ?? [];
+    const stop = (_e, cx) => cx.stop_propagation();
+    const root = layout(), sidebar = find(root, "sidebar"), w = window();
+    const lights = w?.platform === "macos" && w.titlebar === "none" && !w.fullscreen && root?.traffic_lights && sidebar?.hidden
+      ? Math.max(10, (root.traffic_lights[0] + 64) / settings().zoom) : 10;
+    const panel = find(root, "panel"), body = find(root, "panel-body");
+    const needs = agents().filter((a) => a.status === "blocked").length;
+    const argv = new Map(terminals().map((k) => [k.address, k.foreground?.argv ?? []]));
+    const isPlanner = (a, c) => c.name === "planner" || (a && (argv.get(a.address) ?? []).join(" ").includes("--agent planner"));
+    const pill = (c, i) => {
+      const a = agents().find((x) => x.tab === c.id);
+      const program = a?.program ?? panes().find((p) => p.tab === c.id)?.program;
+      const st = a?.status ?? c.status;
+      const info = a ? this.info[a.address] : null;
+      const model = (c.active || isPlanner(a, c)) && info?.model ? [info.model, info.effort].filter(Boolean).join(" · ") : null;
+      return h_flex().id(`tab-${c.id}`).h(32).px(10).gap(7).rounded(8).items_center().flex_none().text_size(13)
+        .border(1).border_color(c.active ? t.border : t.chrome).bg(c.active ? t.raised : t.chrome)
+        .text_color(c.active ? t.foreground : st && st !== "idle" ? t.muted : t.dim)
+        .hover((s) => s.bg(t.hover))
+        .map(this.press(c, i, shown, space))
+        .child(this.icon(program, t))
+        .child(div().max_w(160).truncate().child(c.zoomed ? `${c.name} Z` : c.name))
+        .when(Boolean(model), (el) => el.child(div().flex_none().px(6).py(1).rounded(5).bg(c.active ? t.hover : t.raised).border(1).border_color(t.border).text_size(10.5).text_color(t.muted).child(model)))
+        .when(st === "working", (el) => el.child(svg(`${DIR}/spinner.svg`).size(11).flex_none().text_color(t.working).spin(900)))
+        .when(st === "blocked" || st === "done", (el) => el.child(div().size(7).rounded(4).bg(t[st])));
+    };
+    const tool = (id, icon, label, badge) => {
+      const on = panel && !panel.hidden && body?.active === id;
+      return h_flex().id(`tool-${id}`).h(28).px(10).gap(6).flex_none().items_center().rounded(6).text_size(12.5)
+        .bg(on ? t.hover : t.chrome).text_color(on ? t.foreground : t.muted)
+        .hover((s) => s.bg(t.hover).text_color(t.foreground)).on_mouse_down("left", stop)
+        .on_click(() => {
+          if (on) run("layout.hide", { id: "panel" });
+          else { run("layout.select", { stack: "panel-body", child: id }); run("layout.show", { id: "panel" }); }
+        })
+        .child(svg(icon).size(14).flex_none())
+        .child(label)
+        .when(badge > 0, (el) => el.child(div().px(5).rounded(7).bg(t.blocked).text_size(10).font_semibold().text_color("#ffffff").child(String(badge))));
+    };
+    const tools = h_flex().flex_none().gap(2).p(3).items_center().rounded(9).border(1).border_color(t.border).bg(t.background)
+      .child(tool("agents", `${DIR}/agents.svg`, "Agents", needs))
+      .child(tool("tasks", `${DIR}/tasks.svg`, "Tasks", 0))
+      .child(tool("deck", `${DIR}/deck.svg`, "Deck", 0))
+      .child(tool("files", "mods/workspace-chrome/files.svg", "Files", 0))
+      .child(tool("git", "mods/workspace-chrome/git-branch.svg", "Git", 0));
+    const add = div().id("tab-new").size(28).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim)
+      .hover((s) => s.bg(t.hover).text_color(t.foreground)).on_mouse_down("left", stop)
+      .on_click(() => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }))
+      .child(svg("mods/workspace-chrome/plus.svg").size(14));
+    const strip = h_flex().id("tab-scroll").flex_1().min_w(0).h_full().items_center().gap(3).overflow_x_scrollbar()
+      .children(shown.map((c, i) => pill(c, i))).child(add);
+    return h_flex().size_full().min_w(0).px(10).pl(lights).gap(10).items_center().bg(t.chrome).border_b(1).border_color(t.border)
+      .on_mouse_up("left", () => { this.pressed = null; })
+      .child(strip)
+      .child(tools);
+  }
+
   render() {
     const t = theme();
+    if (props()?.variant === "mix") return this.mix(t);
     const compact = this.compact();
     const space = spaces().find((p) => p.active);
     const shown = space?.tabs ?? [];

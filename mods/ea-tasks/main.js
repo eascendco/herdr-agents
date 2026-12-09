@@ -42,7 +42,7 @@ export default class Tasks extends View {
     return k?.foreground?.cwd ?? k?.cwd ?? null;
   }
 
-  // An agent's role: the value after --agent in what it runs (side-project-builder), else null.
+  // An agent's role: the value after --agent in what it runs (web-builder), else null.
   roleOf(address) {
     const argv = terminals().find((x) => x.address === address)?.foreground?.argv ?? [];
     const i = argv.indexOf("--agent");
@@ -52,7 +52,7 @@ export default class Tasks extends View {
   }
 
   // Everyone with a status on this machine: agents() plus the paneless ones another agent started
-  // with `hc run` (architect, designer, ... under a master tab), which agents() leaves out.
+  // with `hc run` (architect, designer, ... under a master agent), which agents() leaves out.
   members() {
     const list = agents().filter((a) => !a.address.includes("/"));
     const byAddr = new Map(list.map((a) => [a.address, a]));

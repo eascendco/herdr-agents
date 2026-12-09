@@ -10,10 +10,15 @@
 // prompt, no turn), and `sh openrouter-usage.sh` (credits from openrouter.ai, with the key
 // from the macOS Keychain, else OpenCode 1.x's auth.json), plus each key's own spend on this Mac and
 // on every herdr-core machine (run there with exec({ on })).
+// And `sh fal-usage.sh` (fal balance plus this month's spend by model, key from the Keychain's service "fal"),
+// and `sh elevenlabs-usage.sh` (ElevenLabs credits this billing period, key from the Keychain's service "elevenlabs").
 // Settings (optional): data/ea-settings.json, e.g. { "machineLabels": { "my-server": "Lab" } }.
 // "onCall": { "<--agent role>": ["<subagent name>", ...] } lists on-demand subagents under the tab
 // running that role, greyed out while idle; a name shows only if <tab cwd>/.claude/agents/<name>.md exists.
 // "pinTop": ["<--agent role or tab name>", ...] keeps those agents at the top of their space, whatever their status.
+// "startDay": { "minTokens": 150000, "compact": ["planner"] } tunes the footer's "Start the day": idle local Claude
+// agents at or over minTokens of context get /compact (roles in "compact", and sessions with no --agent such as a
+// master agent and the workspace) or /clear (every other role). Lab agents and busy ones are left alone.
 // Machines: `hc machine ls` every 30 s (a login card when one is logged out), a CPU / memory /
 // disk line per machine (`top`, `vm_stat`, `df`, every 30 s here and 60 s on each connected machine).
 // Roles: remembers what each agent tab runs (`hc get`, kept in data/ea-roles.json) so a tab that
@@ -22,6 +27,7 @@ import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, agents, terminals, machines, run, hc, home, openOverlay, closeOverlay, exec, appHome, theme, props, shared, setShared, window, setAgentOrder, nextCommand, readTextFile, writeTextFile, notify } from "herdr";
 import { sprite, NAMES } from "./sprites.js";
+import { pace as weekPace, usableMsBetween, WEEK_MS } from "./pace.js";
 
 const DIR = "mods/ea-sidebar";
 const ICON = (n) => `${DIR}/${n}.svg`;
@@ -91,6 +97,28 @@ async function withEffort(argv, cwd) {
     return m ? [...argv, "--effort", m[1]] : argv;
   }
   return argv;
+}
+// Context tokens of the Claude session running as `pid`: the last assistant turn's input + cache
+// tokens, from the tail of its transcript. 0 when a compact boundary comes after that turn (just
+// compacted) or the session has no turn yet (just cleared), so a second "Start the day" skips it.
+async function sessionTokens(pid) {
+  const sess = JSON.parse(await readTextFile(`${home()}/.claude/sessions/${pid}.json`));
+  if (!/^[0-9a-zA-Z-]+$/.test(sess.sessionId ?? "")) return null;
+  const r = await exec("sh", ["-c", 'for f in "$HOME"/.claude/projects/*/"$1".jsonl; do [ -f "$f" ] && exec tail -c 600000 "$f"; done; exit 1', "ea-sidebar", sess.sessionId]);
+  if (r.code !== 0) return 0;
+  const lines = r.stdout.split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const l = lines[i];
+    if (l.includes('"compact_boundary"')) return 0;
+    if (!l.includes('"usage"')) continue;
+    try {
+      const u = JSON.parse(l).message?.usage;
+      if (!u) continue;
+      const n = (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0);
+      if (n > 0) return n;
+    } catch {}
+  }
+  return 0;
 }
 const GROUP = { blocked: "Needs you", done: "Done", working: "Working", idle: "Idle" };
 
@@ -182,6 +210,10 @@ export default class Sidebar extends View {
           if (c === "relaunch") { this.relaunch(this.bare(), cx); continue; }
           // `herdr-app do ea-sidebar.restart-all` (the footer's "Restart all agents"): update Claude, then restart every local space.
           if (c === "restart-all") { this.restartAll(cx); continue; }
+          // `herdr-app do ea-sidebar.start-day` (the footer's "Start the day"): compact or clear big idle agents.
+          if (c === "start-day") { this.startDay(cx); continue; }
+          // `herdr-app do ea-sidebar.refresh-usage`: same as clicking the Usage "ago" link (Claude, OpenRouter, fal, ElevenLabs).
+          if (c === "refresh-usage") { this.fetchUsage(cx); continue; }
           if (c.startsWith("login=")) { this.login(c.slice(6)); continue; }
           // `herdr-app do ea-sidebar.restart=<space name or id>`: same as the space's restart button.
           if (c.startsWith("restart=")) {
@@ -236,6 +268,8 @@ export default class Sidebar extends View {
         const u = r.code === 127 ? { error: "claude CLI not found" } : parseUsage(r.stdout);
         setShared("ea.usage", { ...u, at: Date.now() });
         setShared("ea.openrouter", await this.openRouter());
+        setShared("ea.fal", await this.fal());
+        setShared("ea.eleven", await this.eleven());
       } catch (e) {
         setShared("ea.usage", { error: String(e), at: Date.now() });
       } finally { this.fetching = false; cx.notify(); }
@@ -284,7 +318,7 @@ export default class Sidebar extends View {
         for (const k of terminals()) {
           const where = k.labels?.where, argv = k.foreground?.argv;
           // Sub-agents started with `hc run` share their parent tab's "space / tab" label; learning
-          // from them overwrote the tab's own role (a master tab came back as its tester sub-agent's role).
+          // from them overwrote the tab's own role (a master agent came back as its tester).
           if (k.state !== "live" || k.parent || !where || !Array.isArray(argv) || !AGENT_PROGRAMS.test(argv[0] ?? "")) continue;
           const role = { argv, machine: k.address.includes("/") ? k.address.split("/")[0] : null };
           if (JSON.stringify(this.roles[where]) !== JSON.stringify(role)) { this.roles[where] = role; changed = true; }
@@ -452,6 +486,62 @@ export default class Sidebar extends View {
     });
   }
 
+  // Footer "Start the day". For each idle local Claude agent (tabs and their `hc run` sub-agents) whose
+  // context is at or over startDay.minTokens: /compact for planners and plain sessions (they keep a
+  // summary of their thread), /clear for every other role (its state lives in files, the planner and git).
+  // Sent with `hc send`, checked Nov 22: both run like typed commands. Status is re-read right
+  // before each send, so an agent that started working in the meantime is skipped.
+  startDay(cx) {
+    if (shared("ea.startDay")) return;
+    setShared("ea.startDay", { at: Date.now() });
+    cx.spawn(async (cx) => {
+      const r = { compacted: [], cleared: [], busy: [], failed: [] };
+      try {
+        const conf = (await this.settings()).startDay ?? {};
+        const min = Number.isFinite(conf.minTokens) ? conf.minTokens : 150000;
+        const keepRoles = Array.isArray(conf.compact) ? conf.compact : ["planner"];
+        for (const a of this.startDayTargets()) {
+          const tokens = await sessionTokens(a.pid).catch(() => null);
+          if (tokens == null || tokens < min) continue;
+          const fresh = await exec("env", ["-u", "HC_TERMINAL_ID", "hc", "get", "--json", a.address]).catch(() => null);
+          let st = null;
+          try { const k = JSON.parse(fresh?.stdout ?? "{}"); st = typeof k.status === "string" ? k.status : k.status?.state; } catch {}
+          if (st === "working" || st === "blocked") { r.busy.push(a.name); continue; }
+          const keep = a.role == null || keepRoles.includes(a.role);
+          const sent = await exec("env", ["-u", "HC_TERMINAL_ID", "hc", "send", a.address, keep ? "/compact" : "/clear"]).catch(() => null);
+          if (sent?.code !== 0) r.failed.push(a.name);
+          else (keep ? r.compacted : r.cleared).push(a.name);
+        }
+      } finally {
+        setShared("ea.startDay", null);
+        const parts = [];
+        if (r.compacted.length) parts.push(`Compacted ${r.compacted.length}: ${r.compacted.join(", ")}.`);
+        if (r.cleared.length) parts.push(`Cleared ${r.cleared.length}: ${r.cleared.join(", ")}.`);
+        if (r.busy.length) parts.push(`Left alone (busy): ${r.busy.join(", ")}.`);
+        if (r.failed.length) parts.push(`Failed: ${r.failed.join(", ")}.`);
+        notify({ title: r.failed.length ? "Start the day: some agents failed" : "Start the day",
+          body: parts.join(" ") || "Every agent is already small. Nothing to do.", level: r.failed.length ? "warning" : "info" });
+        cx.notify();
+      }
+    });
+  }
+
+  // Local Claude agents for "Start the day": tabs in local spaces plus their `hc run` sub-agents.
+  startDayTargets() {
+    const local = new Set(spaces().filter((x) => !x.machine).map((x) => x.id));
+    const live = terminals().filter((k) => k.state === "live" && !k.address.includes("/"));
+    const tabs = live.filter((k) => !k.parent && local.has(k.labels?.["herdr.space"]));
+    const ids = new Set(tabs.map((k) => k.address));
+    return [...tabs, ...live.filter((k) => k.parent && ids.has(k.parent))]
+      .filter((k) => /(^|\/)claude$/.test(k.foreground?.argv?.[0] ?? "") && k.foreground?.pid)
+      .map((k) => {
+        const argv = k.foreground.argv, i = argv.indexOf("--agent");
+        const tab = k.labels?.where ?? k.address;
+        return { address: k.address, pid: k.foreground.pid, role: i >= 0 ? argv[i + 1] ?? null : null,
+          name: k.parent ? `${tab.split(" / ")[0]}/${k.name ?? k.address}` : tab.replace(" / ", "/") };
+      });
+  }
+
   async restartOne(address) {
     const hcx = (args) => exec("env", ["-u", "HC_TERMINAL_ID", "hc", ...args]);
     const get = async () => { const r = await hcx(["get", "--json", address]); return r.code === 0 ? JSON.parse(r.stdout) : null; };
@@ -534,6 +624,44 @@ export default class Sidebar extends View {
     } catch (e) { return { error: String(e), at: Date.now() }; }
   }
 
+  // fal: balance left, and this month's spend split by model (top two, then "other").
+  async fal() {
+    try {
+      const r = await exec("sh", [`${appHome()}/${DIR}/fal-usage.sh`]);
+      if (r.code === 3) return { missing: true, at: Date.now() };
+      if (r.code !== 0) return { error: "couldn't reach fal", at: Date.now() };
+      const d = JSON.parse(r.stdout);
+      const left = Number(d.billing?.credits?.current_balance ?? NaN);
+      if (!Number.isFinite(left)) return { error: "no balance in fal's reply", at: Date.now() };
+      let month = null, models = null;
+      if (Array.isArray(d.usage?.summary)) {
+        const by = {};
+        for (const x of d.usage.summary) {
+          const name = String(x.endpoint_id ?? "?").split("/").filter((p) => p !== "fal-ai").slice(0, 1)[0] ?? "?";
+          by[name] = (by[name] ?? 0) + Number(x.cost_total ?? x.cost ?? 0);
+        }
+        month = Object.values(by).reduce((a, b) => a + b, 0);
+        models = Object.entries(by).sort((a, b) => b[1] - a[1]);
+      }
+      return { left, month, models, at: Date.now() };
+    } catch (e) { return { error: String(e), at: Date.now() }; }
+  }
+
+  // ElevenLabs: credits used and left this billing period, reset date, and any usage-based overage.
+  async eleven() {
+    try {
+      const r = await exec("sh", [`${appHome()}/${DIR}/elevenlabs-usage.sh`]);
+      if (r.code === 3) return { missing: true, at: Date.now() };
+      if (r.code !== 0) return { error: "couldn't reach ElevenLabs", at: Date.now() };
+      const d = JSON.parse(r.stdout);
+      const used = Number(d.character_count ?? NaN), limit = Number(d.character_limit ?? NaN);
+      if (!Number.isFinite(used) || !Number.isFinite(limit)) return { error: "no credits in ElevenLabs' reply", at: Date.now() };
+      const reset = d.next_character_count_reset_unix ? d.next_character_count_reset_unix * 1000 : null;
+      const over = Number(d.current_overage?.amount ?? 0);
+      return { used, limit, left: Math.max(0, limit - used), reset, tier: d.tier ?? null, over, at: Date.now() };
+    } catch (e) { return { error: String(e), at: Date.now() }; }
+  }
+
   async settings() {
     const text = await readTextFile(`${appHome()}/data/ea-settings.json`).catch(() => null);
     try { return text ? JSON.parse(text) : {}; } catch { return {}; }
@@ -588,9 +716,29 @@ export default class Sidebar extends View {
       .text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
       .on_click(action).child(svg(ICON(icon)).size(13)).child(label);
     return v_flex().size_full().bg(t.chrome).border_t(1).border_color(t.border).px(8).pt(4).text_size(12.5)
+      .child(this.startDayRow(t))
       .child(this.restartAllRow(t))
       .child(row("settings", "settings", "Settings", () => run("app.settings")))
       .child(row("machine", "plus", "Add machine", () => run("mod.open", { name: "machine-add" })));
+  }
+
+  // Footer row "Start the day". First click asks, a second click within 5 s runs startDay (in the
+  // body part, through `herdr-app do`, like restartAll; progress comes back through shared ea.startDay).
+  startDayRow(t) {
+    const job = shared("ea.startDay");
+    const asking = this.askingDay && Date.now() < this.askingDay;
+    const el = h_flex().id("start-day").h(26).px(8).gap(9).items_center().rounded(7)
+      .text_color(asking ? t.foreground : t.muted).when(asking, (e) => e.bg(t.working + "33"))
+      .hover((s) => s.bg(t.hover).text_color(t.foreground)).cursor_pointer();
+    if (job) return el.child(svg(ICON("spinner")).size(13).spin(900)).child("Compacting agents…");
+    return el.on_click((_e, cx) => {
+      if (asking) { this.askingDay = 0; exec("herdr-app", ["do", "ea-sidebar.start-day"]); return; }
+      this.askingDay = Date.now() + 5000;
+      cx.spawn(async (cx) => { await exec("sleep", ["5.1"]); cx.notify(); });
+      cx.notify();
+    })
+      .child(svg(ICON("sun")).size(13))
+      .child(asking ? "Compact or clear big idle agents?" : "Start the day");
   }
 
   // Footer row. First click asks with the count, a second click within 5 s runs restartAll (in
@@ -636,10 +784,61 @@ export default class Sidebar extends View {
           .child(svg("icons/claude.svg").size(13).flex_none().text_color("#d97757")).child("Claude"))
         .when(Boolean(u?.error), (el) => el.child(div().flex_1().truncate().text_size(11).text_color(t.dim).child(u.error)))
         .when(!u?.error, (el) => el.child(cell("5h", u?.five)).child(cell("7d", u?.week))))
+      .child(this.rule(t))
       .child(h_flex().w_full().min_w(0).gap(10).items_center().text_size(12.5)
         .child(h_flex().w(96).flex_none().gap(6).items_center().text_color(t.foreground)
-          .child(svg(`${DIR}/openrouter.svg`).size(13).flex_none().text_color(t.foreground)).child("OpenRouter"))
-        .child(this.orCell(t)));
+          .child(h_flex().size(13).flex_none().items_center().justify_center().child(svg(`${DIR}/openrouter.svg`).w(14).h(10).text_color("#c8ff00"))).child("OpenRouter"))
+        .child(this.orCell(t)))
+      .child(this.rule(t))
+      .child(h_flex().w_full().min_w(0).gap(10).items_center().text_size(12.5)
+        .child(h_flex().w(96).flex_none().gap(6).items_center().text_color(t.foreground)
+          .child(svg(`${DIR}/fal.svg`).size(13).flex_none().text_color("#ec0648")).child("fal"))
+        .child(this.falCell(t)))
+      .child(this.rule(t))
+      .child(h_flex().w_full().min_w(0).gap(10).items_center().text_size(12.5)
+        .child(h_flex().w(96).flex_none().gap(6).items_center().text_color(t.foreground)
+          .child(svg(`${DIR}/elevenlabs.svg`).size(13).flex_none().text_color(t.foreground)).child("ElevenLabs"))
+        .child(this.elCell(t)));
+  }
+
+  // Thin centered line between the usage rows.
+  rule(t) {
+    return h_flex().w_full().justify_center().py(2).child(div().h(1).w("70%").bg(t.border));
+  }
+
+  // Bar = this month's spend against (spend + balance left), so it fills as the month eats the balance.
+  falCell(t) {
+    const f = shared("ea.fal");
+    if (!f) return div().flex_1().text_size(11).text_color(t.dim).child("…");
+    if (f.missing) return div().flex_1().text_size(11).text_color(t.dim).child("no key (Keychain service fal)");
+    if (f.error) return div().flex_1().truncate().text_size(11).text_color(t.dim).child(f.error);
+    const money = (v) => (v < 0.005 ? "$0" : "$" + v.toFixed(2));
+    const pct = f.month != null && f.month + f.left > 0 ? (f.month / (f.month + f.left)) * 100 : 0;
+    const top = f.models ? f.models.slice(0, 2).map(([n, v]) => `${n} ${money(v)}`) : [];
+    const rest = f.models ? f.models.slice(2).reduce((a, [, v]) => a + v, 0) : 0;
+    if (rest >= 0.01) top.push(`other ${money(rest)}`);
+    const head = `$${f.left.toFixed(2)} left` + (f.month == null ? "" : ` · ${money(f.month)} this month`);
+    const line = f.month == null ? "spend needs a BILLING key" : top.join(" · ");
+    return v_flex().flex_1().min_w(0).gap(4).child(this.bar(pct, t))
+      .child(div().text_size(11).text_color(f.left < 1 ? t.blocked : t.muted).child(head))
+      .when(Boolean(line), (el) => el.child(div().text_size(10.5).text_color(t.dim).w_full().min_w(0).truncate().child(line)));
+  }
+
+  // Bar = credits used against this period's limit. "1.2M" style counts.
+  elCell(t) {
+    const e = shared("ea.eleven");
+    if (!e) return div().flex_1().text_size(11).text_color(t.dim).child("…");
+    if (e.missing) return div().flex_1().text_size(11).text_color(t.dim).child("no key (Keychain service elevenlabs)");
+    if (e.error) return div().flex_1().truncate().text_size(11).text_color(t.dim).child(e.error);
+    const n = (v) => (v >= 1e6 ? (v / 1e6).toFixed(v >= 1e7 ? 0 : 1) + "M" : v >= 1e3 ? Math.round(v / 1e3) + "k" : String(v));
+    const pct = e.limit > 0 ? (e.used / e.limit) * 100 : 100;
+    const parts = [];
+    if (e.tier) parts.push(e.tier.replace(/_/g, " "));
+    if (e.reset) { const d = new Date(e.reset); parts.push(`resets ${"Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ")[d.getMonth()]} ${d.getDate()}`); }
+    if (e.over >= 0.01) parts.push(`overage $${e.over.toFixed(2)}`);
+    return v_flex().flex_1().min_w(0).gap(4).child(this.bar(pct, t))
+      .child(div().text_size(11).text_color(e.left < e.limit * 0.05 ? t.blocked : t.muted).child(`${n(e.left)} left of ${n(e.limit)} credits`))
+      .when(parts.length > 0, (el) => el.child(div().text_size(10.5).text_color(t.dim).w_full().min_w(0).truncate().child(parts.join(" · "))));
   }
 
   orCell(t) {
@@ -928,12 +1127,170 @@ export default class Sidebar extends View {
         .children(sections));
   }
 
+  // ---- eascend-mix layout (props.variant "mix") -------------------------------------------
+  // Power Tools' sidebar shape with our data: a usage card with a weekly pace forecast (click
+  // opens Power Tools' Agent Usage dialog), spaces as compact rows with an agent count on the
+  // bot, then agents by status for the shown space (Needs you lists every space). The
+  // eascend-agents layout never passes the variant and keeps head/body/foot above.
+
+  // Where the week's usage lands at this pace, with the Agent Usage dialog's rule (pace.js: only
+  // 08:00 to midnight counts as usable time), so the card and the dialog give the same number.
+  pace(w) {
+    const end = w?.resets ? Date.parse(w.resets) : NaN;
+    if (!w || Number.isNaN(end)) return null;
+    const now = Date.now(), start = end - WEEK_MS;
+    const total = usableMsBetween(start, end);
+    const elapsed = total > 0 ? Math.min(1, usableMsBetween(start, now) / total) : 0;
+    const p = weekPace(w.pct, end, now);
+    return { elapsed, heading: p?.state === "ok" ? Math.round(p.projected) : p?.state === "out" ? 100 : null };
+  }
+
+  usageMix(t) {
+    const u = shared("ea.usage");
+    const p = this.pace(u?.week);
+    const row = (label, w, tick) => h_flex().h(20).gap(8).items_center().text_size(12)
+      .child(h_flex().w(66).flex_none().gap(6).items_center().text_color(t.foreground)
+        .child(svg("icons/claude.svg").size(12).flex_none().text_color("#d97757")).child(label))
+      .child(div().flex_1().relative().h(5).rounded(3).bg(t.border)
+        .child(div().h(5).rounded(3).w(`${Math.max(3, Math.min(100, Math.round(w?.pct ?? 0)))}%`).bg((w?.pct ?? 0) >= 90 ? t.blocked : (w?.pct ?? 0) >= 70 ? t.working : "#d9c08a"))
+        .when(tick != null, (el) => el.child(div().absolute().top(-3).left(`${Math.round(tick * 100)}%`).w(2).h(11).rounded(1).bg(t.foreground))))
+      .child(div().w(34).flex_none().text_right().text_color(t.muted).child(w ? `${Math.round(w.pct)}%` : "…"));
+    const tone = !p?.heading ? t.dim : p.heading > 100 ? t.blocked : p.heading > 85 ? t.working : t.ansi2;
+    const line = u?.error ? u.error : !p?.heading ? "week just started" : p.heading > 100 ? `over pace · heading for ${p.heading}%` : p.heading > 85 ? `tight · heading for ${p.heading}%` : `on pace · week heading for ${p.heading}%`;
+    const o = shared("ea.openrouter"), f = shared("ea.fal"), e = shared("ea.eleven");
+    const n = (v) => (v >= 1e6 ? (v / 1e6).toFixed(1) + "M" : v >= 1e3 ? Math.round(v / 1e3) + "k" : String(v));
+    const chip = (id, icon, color, text, low) => h_flex().id(id).flex_1().min_w(0).h(22).px(6).gap(5).items_center().rounded(6).bg(t.raised)
+      .text_size(11).text_color(low ? t.blocked : t.muted)
+      .child(svg(icon).size(11).flex_none().text_color(color)).child(div().truncate().child(text));
+    return v_flex().id("usage-card").mx(12).mt(4).mb(2).px(11).py(9).gap(2).rounded(10).border(1).border_color(t.border).bg(t.background)
+      .cursor_pointer().hover((s) => s.border_color(t.input)).on_click(() => run("mod.open", { name: "ea-usage" }))
+      .child(row("5 hour", u?.five, null))
+      .child(row("Week", u?.week, p ? p.elapsed : null))
+      .child(div().pt(2).text_size(11.5).text_color(tone).truncate().child(line))
+      // A chip per spend service with a key; no row at all for someone who uses none of them.
+      .when(![o, f, e].every((x) => x?.missing), (el) => el.child(h_flex().pt(6).gap(5)
+        .when(!o?.missing, (r) => r.child(chip("spend-or", `${DIR}/openrouter.svg`, "#c8ff00", o?.left != null ? `$${o.left.toFixed(2)}` : "…", o?.left != null && o.left < 1)))
+        .when(!f?.missing, (r) => r.child(chip("spend-fal", `${DIR}/fal.svg`, "#ec0648", f?.left != null ? `$${f.left.toFixed(2)}` : "…", f?.left != null && f.left < 1)))
+        .when(!e?.missing, (r) => r.child(chip("spend-el", `${DIR}/elevenlabs.svg`, t.foreground, e?.left != null ? n(e.left) : "…", e?.limit && e.left < e.limit * 0.05)))));
+  }
+
+  spaceRow(s, mine, groupOf, t) {
+    const colors = shared("space.colors") ?? {};
+    const color = colors[s.id] ?? "ansi6";
+    const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color] ?? t.accent);
+    const picks = shared("ea.avatars") ?? {};
+    const name = picks[s.id] ?? "bot";
+    const top = mine.reduce((m, a) => ((RANK[groupOf.get(a.address)] ?? 0) > (RANK[m] ?? 0) ? groupOf.get(a.address) : m), "idle");
+    const badge = top === "blocked" ? t.blocked : top === "done" ? t.done : top === "working" ? t.working : t.dim;
+    const health = s.machine ? this.healthText(s.machine).replace(/ · disk.*$/, "") : "";
+    const tabsHere = terminals().filter((k) => k.state === "live" && !k.parent && k.labels?.["herdr.space"] === s.id).length;
+    return h_flex().id(`mspace-${s.id}`).h(34).mx(8).px(9).gap(10).items_center().rounded(8).cursor_pointer()
+      .when(s.active, (el) => el.bg(t.selected)).hover((st) => st.bg(t.hover))
+      .on_click(() => run("space.select", { id: s.id }))
+      .on_mouse_down("right", () => openOverlay({ mod: "menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: s.id } } }))
+      .child(div().relative().size(20).flex_none()
+        .child(name === "bot" && ownBot(s) ? image(`${DIR}/bots/${ownBot(s)}.svg`).size(20).rounded(6)
+          : name === "bot" ? this.bot(fill) : sprite(name, fill, { div, v_flex, h_flex }))
+        .when(mine.length > 0, (el) => el.child(h_flex().absolute().top(-5).left(12).h(14).min_w(14).px(3).rounded(7).items_center().justify_center()
+          .border(2).border_color(t.chrome).bg(badge).text_size(9).font_semibold().text_color("#111111").child(String(mine.length)))))
+      .child(div().flex_1().min_w(0).truncate().text_size(13.5).text_color(s.active ? t.foreground : t.muted).child(s.name))
+      .when(Boolean(health), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(health)))
+      .when(!health && Boolean(s.branch), (el) => el.child(div().flex_none().max_w(80).truncate().text_size(11.5).text_color(t.dim).child(s.branch)))
+      .when(s.active && !s.machine && tabsHere > 0, (el) => el.child(this.restartButton(s, tabsHere, t)));
+  }
+
+  bodyMix(t) {
+    const sp = spaces(), order = [];
+    const live = agents(), known = new Set(live.map((a) => a.address));
+    const quiet = terminals().filter((k) => k.state === "live" && !k.parent && !known.has(k.address)
+      && /(^|\/)claude$/.test(k.foreground?.argv?.[0] ?? "") && k.labels?.["herdr.space"] && k.labels?.["herdr.tab"])
+      .map((k) => ({ address: k.address, space: k.labels["herdr.space"], tab: k.labels["herdr.tab"],
+        tab_name: k.labels.where?.split(" / ").pop() ?? k.address, status: "idle", quiet: true, program: k.program, focused: false }));
+    const list = [...live, ...quiet];
+    const all = terminals(), listed = new Map(list.map((a) => [a.address, a.status]));
+    const parents = new Map(all.map((k) => [k.address, k.parent]));
+    const tops = list.filter((a) => !(parents.get(a.address) && listed.has(parents.get(a.address))));
+    // The row shows the latest real prompt, not the session title (set once, early).
+    const info = Object.fromEntries(Object.entries(shared("ea.info") ?? {}).map(([k, v]) => [k, v?.ask ? { ...v, task: v.ask } : v]));
+    const groupOf = new Map(tops.map((a) => [a.address, this.urgency(a, all, listed, info[a.address])]));
+    const active = sp.find((s) => s.active);
+    const scope = localStorage.getItem("scope") ?? "space";
+    const inScope = tops.filter((a) => scope === "all" || a.space === active?.id);
+    const spaceName = new Map(sp.map((s) => [s.id, s.name]));
+    const states = shared("ea.machines") ?? {};
+    const roleOf = (a) => { const v = all.find((k) => k.address === a.address)?.foreground?.argv ?? []; const i = v.indexOf("--agent"); return i >= 0 ? v[i + 1] : null; };
+    const pins = this.pinTop ?? [];
+    const pinAt = (a) => { const i = pins.indexOf(roleOf(a)); return i >= 0 ? i : pins.indexOf(a.tab_name); };
+    const head = (label, color, extra) => h_flex().pl(17).pr(12).pt(9).pb(2).gap(6).items_center().text_size(11.5).font_semibold().text_color(color)
+      .child(label).when(Boolean(extra), (el) => el.child(div().font_normal().text_color(t.dim).child(extra)));
+    const rows = [];
+    const push = (a, other) => {
+      order.push(a.address);
+      rows.push(other ? v_flex().child(this.agentRow(a, info[a.address], t)).child(div().pl(31).mt(-4).pb(2).text_size(10.5).text_color(t.dim).child(spaceName.get(a.space) ?? ""))
+        : this.agentRow(a, info[a.address], t));
+      rows.push(...this.subRows(a, all, listed, info[a.address], t));
+    };
+    const blocked = tops.filter((a) => groupOf.get(a.address) === "blocked");
+    if (blocked.length) { rows.push(head(`Needs you ${blocked.length}`, t.blocked, "· all spaces")); for (const a of blocked) push(a, a.space !== active?.id); }
+    const pinned = inScope.filter((a) => pinAt(a) >= 0 && !blocked.includes(a)).sort((x, y) => pinAt(x) - pinAt(y));
+    if (pinned.length) { rows.push(head("Pinned", t.muted)); for (const a of pinned) push(a, scope === "all"); }
+    const idleOpen = localStorage.getItem("idleOpen") !== "0";
+    for (const st of ["working", "done", "idle"]) {
+      const group = inScope.filter((a) => groupOf.get(a.address) === st && !pinned.includes(a));
+      if (!group.length) continue;
+      const label = `${GROUP[st]} ${group.length}`;
+      if (st === "idle") {
+        rows.push(h_flex().id("idle-fold").cursor_pointer().on_click((_e, cx) => { localStorage.setItem("idleOpen", idleOpen ? "0" : "1"); cx.notify(); })
+          .child(head(label, t.dim)).child(svg(ICON(idleOpen ? "chevron-down" : "chevron-right")).size(11).mt(7).text_color(t.dim)));
+        if (!idleOpen) continue;
+      } else rows.push(head(label, t[st]));
+      for (const a of group) push(a, scope === "all");
+    }
+    if (!rows.length) rows.push(div().pl(17).py(6).text_size(11.5).text_color(t.dim).child("No agents here"));
+    setAgentOrder(order);
+    const seg = (id, label) => div().id(`scope-${id}`).px(8).py(2).rounded(5).text_size(11.5).cursor_pointer()
+      .bg(scope === id ? t.selected : t.chrome).text_color(scope === id ? t.foreground : t.muted)
+      .on_click((_e, cx) => { localStorage.setItem("scope", id); cx.notify(); }).child(label);
+    const bare = this.bare();
+    const away = Object.keys(states).filter((m) => states[m] !== "connected" && Object.values(this.roles ?? {}).some((r) => r.machine === m));
+    const logins = Object.keys(states).filter((m) => states[m] === "needs_login");
+    return v_flex().size_full().min_h(0).bg(t.chrome)
+      .child(this.usageMix(t))
+      .child(v_flex().id("ea-mix").flex_1().min_h(0).pb(10).overflow_y_scrollbar()
+        .child(h_flex().h(32).pl(17).pr(10).items_center().text_size(12).text_color(t.muted)
+          .child(div().flex_1().child("Spaces"))
+          .child(this.button("space-new", svg(ICON("plus")).size(13), () => run("space.new"), t)))
+        .children(logins.map((m) => div().px(10).pb(6).child(this.notice(`login-${m}`, t.ansi5 ?? t.accent, `Herdr is logged out of ${m}`,
+          "Its tabs keep running. Log in to see them here again.", "Log in", () => this.login(m), t))))
+        .when(bare.length > 0, (el) => el.child(div().px(10).pb(6).child(this.notice("relaunch", t.working, `${bare.length} agent tab${bare.length > 1 ? "s are" : " is"} a plain shell`,
+          bare.map((b) => b.where).join(", ") + (away.length ? `. Not checked: ${away.join(", ")}.` : ""), "Relaunch agents", (_e, cx) => this.relaunch(bare, cx), t))))
+        .children(sp.map((s) => this.spaceRow(s, tops.filter((a) => a.space === s.id), groupOf, t)))
+        .child(h_flex().h(32).mt(8).pl(17).pr(10).gap(6).items_center().text_size(12).text_color(t.muted)
+          .child("Agents").child(div().text_color(t.dim).child(String(inScope.length))).child(div().flex_1())
+          .child(h_flex().p(2).gap(2).rounded(7).border(1).border_color(t.border).bg(t.background)
+            .child(seg("space", active?.name ?? "Space")).child(seg("all", "All"))))
+        .child(v_flex().px(0).children(rows.map((r) => div().px(8).child(r)))));
+  }
+
+  footMix(t) {
+    const row = (id, icon, label, action) => h_flex().id(id).h(26).flex_1().px(8).gap(8).items_center().rounded(7)
+      .text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+      .on_click(action).child(svg(ICON(icon)).size(13)).child(label);
+    return v_flex().size_full().bg(t.chrome).border_t(1).border_color(t.border).px(8).pt(5).text_size(12.5)
+      .child(this.startDayRow(t))
+      .child(this.restartAllRow(t))
+      .child(h_flex().gap(2)
+        .child(row("settings", "settings", "Settings", () => run("app.settings")))
+        .child(row("machine", "plus", "Add machine", () => run("mod.open", { name: "machine-add" }))));
+  }
+
   render(cx) {
     this.rcx = cx;
     const t = theme();
     if (props()?.subMenu) return this.subMenu(t);
+    const mix = props()?.variant === "mix";
     if (this.part === "head") return this.head(t);
-    if (this.part === "foot") return this.foot(t);
-    return this.body(t);
+    if (this.part === "foot") return mix ? this.footMix(t) : this.foot(t);
+    return mix ? this.bodyMix(t) : this.body(t);
   }
 }

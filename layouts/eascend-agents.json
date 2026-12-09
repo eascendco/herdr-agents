@@ -1,78 +1,104 @@
 {
   "id": "root",
   "type": "row",
+  "title": "eascend Agents",
+  "preview": "layouts/eascend-agents.svg",
+  "background": "canvas",
+  "theme": "graphite",
+  "terminal_padding": [
+    14,
+    12
+  ],
+  "divider": {
+    "width": 1,
+    "color": "border"
+  },
+  "titlebar": "none",
+  "traffic_lights": [
+    12,
+    16
+  ],
   "children": [
     {
       "id": "sidebar",
       "type": "column",
+      "size": {
+        "px": 276
+      },
+      "min": 44,
+      "max": 480,
+      "background": "chrome",
+      "resizable": false,
       "children": [
         {
           "id": "brand",
           "type": "block",
-          "content": {
-            "mod": "ea-sidebar",
-            "props": {
-              "part": "head"
-            }
-          },
           "size": {
             "px": 50
           },
-          "window_drag": true
+          "window_drag": true,
+          "content": {
+            "mod": "ea-sidebar",
+            "props": {
+              "part": "head",
+              "variant": "mix"
+            }
+          }
         },
         {
           "id": "sidebar-body",
           "type": "block",
+          "size": {
+            "weight": 1
+          },
           "content": {
             "mod": "ea-sidebar",
             "props": {
-              "part": "body"
+              "part": "body",
+              "variant": "mix"
             }
-          },
-          "size": {
-            "weight": 1
           }
         },
         {
           "id": "sidebar-footer",
           "type": "block",
+          "size": {
+            "px": 96
+          },
           "content": {
             "mod": "ea-sidebar",
             "props": {
-              "part": "foot"
+              "part": "foot",
+              "variant": "mix"
             }
-          },
-          "size": {
-            "px": 90
           }
         }
-      ],
-      "size": {
-        "px": 280
-      },
-      "min": 44,
-      "max": 480,
-      "background": "chrome",
-      "resizable": false
+      ]
     },
     {
       "id": "work",
       "type": "column",
+      "resizable": false,
       "children": [
         {
           "id": "tabs",
           "type": "block",
-          "content": {
-            "mod": "ea-tabs"
-          },
           "size": {
-            "px": 128
+            "px": 48
           },
-          "window_drag": true
+          "window_drag": true,
+          "content": {
+            "mod": "ea-tabs",
+            "props": {
+              "variant": "mix"
+            }
+          }
         },
         {
           "id": "work-body",
           "type": "row",
+          "padding": 8,
+          "gap": 8,
           "children": [
             {
               "id": "main",
@@ -106,11 +132,38 @@
             {
               "id": "panel",
               "type": "column",
+              "size": {
+                "px": 404
+              },
+              "min": 340,
+              "max": 900,
               "children": [
                 {
                   "id": "panel-body",
                   "type": "stack",
+                  "active": "agents",
                   "children": [
+                    {
+                      "id": "agents",
+                      "type": "block",
+                      "content": {
+                        "mod": "ea-agents"
+                      }
+                    },
+                    {
+                      "id": "tasks",
+                      "type": "block",
+                      "content": {
+                        "mod": "ea-tasks"
+                      }
+                    },
+                    {
+                      "id": "deck",
+                      "type": "block",
+                      "content": {
+                        "mod": "ea-flightdeck"
+                      }
+                    },
                     {
                       "id": "files",
                       "type": "column",
@@ -135,67 +188,32 @@
                       ]
                     },
                     {
-                      "id": "inbox",
+                      "id": "git",
                       "type": "block",
                       "content": {
-                        "mod": "ea-inbox"
-                      }
-                    },
-                    {
-                      "id": "tasks",
-                      "type": "block",
-                      "content": {
-                        "mod": "ea-tasks"
-                      }
-                    },
-                    {
-                      "id": "deck",
-                      "type": "block",
-                      "content": {
-                        "mod": "ea-flightdeck"
+                        "mod": "git-panel"
                       }
                     }
-                  ],
-                  "active": "files"
+                  ]
                 }
-              ],
-              "size": {
-                "px": 368
-              },
-              "min": 280,
-              "max": 900
+              ]
             }
-          ],
-          "padding": 8,
-          "gap": 8
+          ]
         },
         {
           "id": "status",
           "type": "block",
-          "content": {
-            "mod": "ea-status"
-          },
           "size": {
-            "px": 28
+            "px": 30
+          },
+          "content": {
+            "mod": "ea-status",
+            "props": {
+              "variant": "mix"
+            }
           }
         }
-      ],
-      "resizable": false
+      ]
     }
-  ],
-  "background": "canvas",
-  "theme": "graphite",
-  "terminal_padding": [
-    14,
-    12
-  ],
-  "divider": {
-    "width": 1,
-    "color": "border"
-  },
-  "titlebar": "none",
-  "traffic_lights": [
-    12,
-    16
   ]
 }

@@ -1,0 +1,22 @@
+{
+  "place": "none",
+  "title": "eascend Usage",
+  "description": "Agent Usage for the eascend layout: Claude's week and its verdict, OpenRouter, fal and ElevenLabs spend, Burning now and By agent per Herdr tab, then projects, models and token mix.",
+  "license": "Derived from Power Tools' agent-usage mod (Herdr mods, Apache-2.0). Modified for eascend; see the NOTICE comment at the top of main.js.",
+  "overlay": {
+    "kind": "dialog",
+    "width": 1340,
+    "height": 812
+  },
+  "palette": [
+    {
+      "title": "Agent Usage: eascend",
+      "command": "mod.open",
+      "args": {
+        "name": "ea-usage"
+      },
+      "group": "Usage",
+      "words": "limits tokens cost pace dashboard openrouter fal elevenlabs"
+    }
+  ]
+}

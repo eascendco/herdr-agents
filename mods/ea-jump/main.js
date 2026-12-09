@@ -1,6 +1,6 @@
 // eascend Agents jump palette (cmd-k in the eascend-agents layout). Type a few letters to go to
 // any agent, on this computer or another machine, or any space; or run an action: relaunch agent
-// tabs that came back as plain shells, log in to a machine, open the inbox, fold the tab bar.
+// tabs that came back as plain shells, log in to a machine, open the Agents panel.
 // ↑/↓ and Enter, Esc to leave. Reads agents(), spaces(), terminals() and the shared state the
 // ea-* mods keep (ea.info, ea.questions, ea.machines); actions go to ea-sidebar through
 // `herdr-app do`. Based on Herdr's shipped picker mod (Apache-2.0).
@@ -61,8 +61,7 @@ export default class Jump extends View {
     for (const [m, st] of Object.entries(shared("ea.machines") ?? {})) {
       if (st === "needs_login") actions.push({ id: `login=${m}`, label: `Log in to ${m}`, note: "opens a tab with the login" });
     }
-    actions.push({ id: "inbox", label: "Open the inbox", note: "agents that need you" });
-    actions.push({ id: "fold", label: "Fold or unfold the tab bar", note: "⌘⇧T" });
+    actions.push({ id: "agents", label: "Open the Agents panel", note: "agents that need you" });
     actions.push({ id: "tab", label: "New tab", note: "⌘T" });
     actions.push({ id: "space", label: "New space", note: "⌘N" });
     const acts = actions.filter((x) => hit(x.label, x.note));
@@ -79,8 +78,7 @@ export default class Jump extends View {
     if (r.kind === "agent") { run("space.select", { id: r.a.space }); run("tab.select", { id: r.a.tab }); run("agent.focus", { terminal: r.a.address }); }
     else if (r.kind === "space") run("space.select", { id: r.s.id });
     else if (r.x.id === "relaunch" || r.x.id.startsWith("login=")) exec("herdr-app", ["do", `ea-sidebar.${r.x.id}`]);
-    else if (r.x.id === "inbox") { run("layout.select", { stack: "panel-body", child: "inbox" }); run("layout.show", { id: "panel" }); }
-    else if (r.x.id === "fold") exec("herdr-app", ["do", "ea-tabs.fold"]);
+    else if (r.x.id === "agents") { run("layout.select", { stack: "panel-body", child: "agents" }); run("layout.show", { id: "panel" }); }
     else if (r.x.id === "tab") run("tab.new");
     else if (r.x.id === "space") run("space.new");
   }

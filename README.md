@@ -4,31 +4,54 @@ An agent cockpit for [Herdr](https://herdr.dev). It runs many Claude Code agents
 
 It has two parts:
 
+- **Mods and a layout** (`mods/`, `layouts/`): the Herdr window itself. A usage card with Claude's week pace and your OpenRouter, fal and ElevenLabs balances, spaces with their agents grouped by status, tab pills with a side-panel tool switch, an Agents panel where you answer agent questions, a Tasks panel, a Flight deck of context and token use, a Git panel, an Agent Usage dialog and a Cmd+K jump palette.
 - **Role templates** (`templates/`): one file per agent role. Each says how to start the agent and what it may and may not do.
-- **Mods and a layout** (`mods/`, `layouts/`): the Herdr window itself. Spaces and agents grouped by status, a card per tab with its task and live action, an Inbox for agent questions, a Tasks panel, a Flight deck of context and token use, and a Cmd+K jump palette.
 
-## Screenshot
+![eascend Agents](preview.png)
 
-_Screenshot coming. It will show the sidebar, the tab cards, a working agent and an Inbox question._
+## Close up
+
+The Agent Usage dialog (click the usage card or the status bar): where Claude's week is heading, which project and agent used it, and what's left on OpenRouter, fal and ElevenLabs.
+
+![Agent Usage dialog](screenshots/agent-usage.png)
+
+<table>
+<tr>
+<td width="40%" valign="top"><img src="screenshots/sidebar.png" alt="Sidebar"></td>
+<td width="60%" valign="top"><img src="screenshots/tasks.png" alt="Tasks panel"></td>
+</tr>
+<tr>
+<td valign="top">The sidebar: week pace, spend chips, spaces, and agents by status with each one's latest ask.</td>
+<td valign="top">The Tasks panel: the focused agent's plan from <code>plans/*.md</code>. Click an item to move it along in the file.</td>
+</tr>
+</table>
+
+Numbers in these shots are from a demo setup, not a real account.
 
 ## Requirements
 
 - macOS. The health and usage scripts use `top`, `vm_stat`, `df` and the Keychain.
 - [Herdr](https://herdr.dev), with `herdr-app` (mods and layouts) and `hc` from herdr-core (templates, `hc run`, `hc send`).
-- [Claude Code](https://claude.com/claude-code) (`claude` on your PATH). Task, live action and touched files come from its session files under `~/.claude`.
-- Python 3 for the Flight deck, Node 18 or later to run the tests.
-- Optional: an OpenRouter key (Keychain service `openrouter`, or `~/.config/openrouter/key`) for the usage bar, and `roundup-files` from [carstenlucke/herdr-roundup](https://github.com/carstenlucke/herdr-roundup) for the Files tree.
+- [Claude Code](https://claude.com/claude-code) (`claude` on your PATH). Task, live action, usage and touched files come from its session files under `~/.claude`.
+- Node 18 or later (the Agent Usage dialog's collectors and the tests), Python 3 for the Flight deck.
+- `git-panel` and `git-diff` from [stefanoginella/herdr-powertools](https://github.com/stefanoginella/herdr-powertools) for the Git panel.
+- `roundup-files` from [carstenlucke/herdr-roundup](https://github.com/carstenlucke/herdr-roundup) for the Files tree, or Herdr's shipped `files` mod.
+- Optional: OpenRouter, fal and ElevenLabs keys to see their balances.
 
 OpenCode and Codex agents show their status, but not task details.
 
 ## Install
 
-1. Copy `layouts/eascend-agents.json` into `~/.config/herdr-app/layouts/`.
-2. Copy each `mods/ea-*` folder into `~/.config/herdr-app/mods/`.
-3. Install `roundup-files`, or point the `files-tree` block in the layout at Herdr's shipped `files` mod.
-4. Merge `keys.json` into your Herdr keys (Cmd+K jump, Cmd+Shift+T fold the tab bar).
+Ask the Herdr agent to add this layout from `github.com/eascendco/herdr-agents`, or copy it yourself:
+
+1. Copy `layouts/eascend-agents.json` (and `eascend-agents.svg`) into `~/.config/herdr-app/layouts/` and each `mods/ea-*` folder into `~/.config/herdr-app/mods/`.
+2. Install `git-panel` and `git-diff` from Power Tools, and `roundup-files` (or point the `files-tree` block in the layout at Herdr's shipped `files` mod).
+3. Merge `keys.json` into your Herdr keys for the Cmd+K jump.
+4. Optional: put your OpenRouter, fal and ElevenLabs keys in the macOS Keychain (services `openrouter`, `fal`, `elevenlabs`) or in `~/.config/<service>/key`. The sidebar leaves out any service without a key.
 5. Run `herdr-app check` on each mod, then switch layouts with Ctrl+Shift+L.
 6. Copy the files in `templates/` into `~/.config/herdr-core/templates/` and edit them for your own projects.
+
+What it runs and reads: `claude` (its own usage request), `node`, `curl` to openrouter.ai, api.fal.ai and api.elevenlabs.io with your keys (sent on stdin), `hc` (read, keys, send, get, machine), `git status`, `top`, `vm_stat`, `df`, `ps`, and Claude Code's session files under `~/.claude`.
 
 ## How the role templates work
 
@@ -45,16 +68,18 @@ The templates here are the ones this setup uses: `planner`, plus `eascend-market
 
 ## How the mods work
 
-Each mod is a folder with a `mod.json` (title and placement) and a `main.js` that Herdr runs. The layout places them: the sidebar on the left, tab cards on top, the active tab in the middle, a side panel on the right and a status bar at the bottom. The mods share state through Herdr's `shared()` store, so one mod reads Claude's session files and the others reuse what it found.
+Each mod is a folder with a `mod.json` (title and placement) and a `main.js` that Herdr runs. The layout places them: the sidebar on the left, tab pills on top, the active tab in the middle, a side panel on the right and a status bar at the bottom. The mods share state through Herdr's `shared()` store, so one mod reads Claude's session files and the others reuse what it found.
 
-- `ea-sidebar`: spaces as cards with their agents grouped by status (Needs you, Done, Working, Idle), sub-agents, machines with CPU, memory and disk, Claude and OpenRouter usage, and a one-click relaunch for agents that came back as a plain shell.
-- `ea-tabs`: the tab bar, one card per tab with the agent's task, what it's doing now, its last reply, model and context size.
-- `ea-inbox`: agents that need you or just finished. Answer a choice question from the panel; it re-reads the screen before sending keys.
-- `ea-activity`: what the focused agent is doing right now and the last files it read or edited.
+- `ea-sidebar`: the usage card (5-hour and week bars, where the week is heading, spend chips), spaces with an agent count, agents grouped by status (Needs you, Working, Done, Idle) with each one's latest ask, sub-agents, machines with CPU, memory and disk, and a one-click relaunch for agents that came back as a plain shell.
+- `ea-tabs`: tab pills with the model on the active tab, and the switch between the side panel's tools.
+- `ea-agents`: the Agents panel. Who needs you, with question cards you answer from the panel (it re-reads the screen before sending keys), what just finished, what the planner delegated, and a Machines view.
 - `ea-tasks`: the focused agent's task from a `plans/*.md` file, with work items you can move along and an add box.
 - `ea-flightdeck`: every local Claude agent's context fill, tokens in and out, tool calls and run time.
+- `ea-activity`: what the focused agent is doing right now and the last files it read or edited, above the Files tree.
+- `ea-usage`: the Agent Usage dialog, adapted from Power Tools' `agent-usage`: the week's forecast and chart, Burning now, usage by agent and project, models and spend.
 - `ea-jump`: the Cmd+K palette to jump to any agent, space or action.
-- `ea-status`: the status bar with usage, Herdr's CPU and memory, working agent count and the machine.
+- `ea-status`: the status bar with the machine, branch, agent count, usage, CPU and memory.
+- `ea-inbox`: the older Inbox panel. The Agents panel replaced it in this layout; it ships for anyone who wants it back.
 
 Each space starts with a bot avatar. A space whose name contains "eascend" or "lab" gets its own bot from `mods/ea-sidebar/bots/`; others get one in the space's color. Option-click an avatar to cycle through the pixel sprites.
 
