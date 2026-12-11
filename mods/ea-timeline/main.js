@@ -3,7 +3,8 @@
 // and its recommendation until a later reply settles it or you answer it), a card (next step, commits it named,
 // links), then a newest-first track: your messages, its replies (a one or two line summary, full
 // text on click), screenshots and pages it opened, took or linked, idle gaps folded into a squiggle,
-// and agent-to-agent messages folded into one grey row.
+// and agent-to-agent messages folded into one grey row. Shows only what came after the agent's
+// Claude process started (startedAt in its session file), so restarting agents clears it.
 //
 // Read-only: it never types, answers or sends anything to an agent. Reads Claude Code's own files
 // (~/.claude/sessions/<pid>.json and the session transcript, via scan.py from where it last stopped)
@@ -157,7 +158,11 @@ export default class Timeline extends View {
     const r = await exec("python3", ["-I", `${appHome()}/${DIR}/scan.py`, path, `${appHome()}/${DATA}/scan/${id}.json`, s.cwd ?? home()], { timeout: 60000 });
     if (r.code !== 0) return;
     const got = JSON.parse(r.stdout);
-    this.data[a.address] = { sid: id, ...got };
+    // Only what happened since this Claude process started: a restart (even one that resumes the
+    // same conversation) starts the timeline clear. Reopening Herdr alone keeps it.
+    const since = Number(s.startedAt) || 0;
+    const events = since ? (got.events ?? []).filter((e) => e.at >= since) : (got.events ?? []);
+    this.data[a.address] = { sid: id, ...got, events, title: events.length ? got.title : null };
   }
 
   // A reply is finished once something came after it, or its agent stopped working.
