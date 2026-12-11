@@ -165,6 +165,13 @@
                       }
                     },
                     {
+                      "id": "timeline",
+                      "type": "block",
+                      "content": {
+                        "mod": "ea-timeline"
+                      }
+                    },
+                    {
                       "id": "files",
                       "type": "column",
                       "children": [

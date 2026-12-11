@@ -1,7 +1,7 @@
 // eascend Agents tab bar: the shown space's tabs as detail cards (agent, status and time,
 // task, its last message, model and context) or as compact pills. `ea-tabs:fold` (cmd-shift-t)
 // switches between them and resizes the bar. On the right, in one row: that switch, new tab, and the
-// Files ± / Inbox / Tasks / Flight deck switch for the side panel (Roundup's tab-bar switch).
+// Files ± / Inbox / Tasks / Flight deck / Timeline switch for the side panel (Roundup's tab-bar switch).
 //
 // It also keeps `shared("ea.info")`: per agent, its task (Claude's session title), last reply,
 // model and context tokens, which the sidebar and inbox read too. Read from Claude Code's own
@@ -400,6 +400,7 @@ export default class Tabs extends View {
       .child(tool("agents", `${DIR}/agents.svg`, "Agents", needs))
       .child(tool("tasks", `${DIR}/tasks.svg`, "Tasks", 0))
       .child(tool("deck", `${DIR}/deck.svg`, "Deck", 0))
+      .child(tool("timeline", `${DIR}/timeline.svg`, "Timeline", shared("ea.timeline")?.waiting ?? 0))
       .child(tool("files", "mods/workspace-chrome/files.svg", "Files", 0))
       .child(tool("git", "mods/workspace-chrome/git-branch.svg", "Git", 0));
     const add = div().id("tab-new").size(28).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim)
@@ -448,6 +449,7 @@ export default class Tabs extends View {
       panelButton("inbox", "Inbox", needs),
       panelButton("tasks", "Tasks", 0),
       panelButton("deck", "Flight deck", 0),
+      panelButton("timeline", "Timeline", shared("ea.timeline")?.waiting ?? 0),
     ];
     // One row in both modes: Compact/Details, +, then the panel switch.
     const side = h_flex().flex_none().gap(4).items_center().children(controls);

@@ -4,7 +4,7 @@ An agent cockpit for [Herdr](https://herdr.dev). It runs many Claude Code agents
 
 It has two parts:
 
-- **Mods and a layout** (`mods/`, `layouts/`): the Herdr window itself. A usage card with Claude's week pace and your OpenRouter, fal and ElevenLabs balances, spaces with their agents grouped by status, tab pills with a side-panel tool switch, an Agents panel where you answer agent questions, a Tasks panel, a Flight deck of context and token use, a Git panel, an Agent Usage dialog and a Cmd+K jump palette.
+- **Mods and a layout** (`mods/`, `layouts/`): the Herdr window itself. A usage card with Claude's week pace and your OpenRouter, fal and ElevenLabs balances, spaces with their agents grouped by status, tab pills with a side-panel tool switch, an Agents panel where you answer agent questions, a Tasks panel, a Flight deck of context and token use, a Timeline of each agent's conversation, a Git panel, an Agent Usage dialog and a Cmd+K jump palette.
 - **Role templates** (`templates/`): one file per agent role. Each says how to start the agent and what it may and may not do.
 
 ![eascend Agents](preview.png)
@@ -75,6 +75,7 @@ Each mod is a folder with a `mod.json` (title and placement) and a `main.js` tha
 - `ea-agents`: the Agents panel. Who needs you, with question cards you answer from the panel (it re-reads the screen before sending keys), what just finished, what the planner delegated, and a Machines view.
 - `ea-tasks`: the focused agent's task from a `plans/*.md` file, with work items you can move along and an add box.
 - `ea-flightdeck`: every local Claude agent's context fill, tokens in and out, tool calls and run time.
+- `ea-timeline`: one read-only timeline per Claude agent in the space, so a question an agent asked you doesn't get buried under later reports. Open questions stay pinned in red with their options until a later reply settles them; below are your messages, short summaries of each reply (full text on click), thumbnails of images and pages it opened or linked, idle gaps, and agent-to-agent messages folded into one row. Summaries come from Haiku through `claude -p` on your own Claude plan, once per reply and cached; set `"timeline": { "summaries": false }` in `data/ea-settings.json` to turn them off. Page thumbnails use headless Chrome if it's installed.
 - `ea-activity`: what the focused agent is doing right now and the last files it read or edited, above the Files tree.
 - `ea-usage`: the Agent Usage dialog, adapted from Power Tools' `agent-usage`: the week's forecast and chart, Burning now, usage by agent and project, models and spend.
 - `ea-jump`: the Cmd+K palette to jump to any agent, space or action.
