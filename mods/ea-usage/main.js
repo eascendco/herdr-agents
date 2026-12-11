@@ -18,6 +18,7 @@
 //   top         the verdict and the Claude week ruler | the three spend cards
 //   middle      the Claude week chart | Burning now, By agent, Where it went
 //   bottom      the period switch with the projects | Models | Token mix and machines
+// Clicking a spend card swaps the body for that service's details (details.js); ‹ Agent Usage or Esc goes back.
 //
 // render() only reads what collect() and the tasks made; every shape is made in a task (build()).
 // A task waits with `cx.sleep(0)`, never `await null` (agent-usage's note: a continuation queued in
@@ -32,6 +33,7 @@ import { limitBlock, paceWords, levelColor, dayWord, clock, dryAt, perDay, short
 import * as alias from "./alias.js";
 import { runRemote } from "./remote-run.js";
 import { RULES, PRICES, cleanRules, cleanPrices, rulesSig } from "./model-rules.js";
+import { SERVICES, load as loadDetails, body as detailsBody } from "./details.js";
 
 const DIR = "mods/ea-usage";
 const HERE = () => `${appHome()}/${DIR}`;
@@ -163,6 +165,10 @@ export default class Usage extends View {
     this.lastCollect = 0;
     this.usageAt = null;
     this.plan = null;
+    this.detail = null;     // "or" | "fal" | "el" while a details view shows
+    this.details = {};      // kind → what details.js's load() made
+    this.detailBusy = {};
+    this.detailRange = { or: "30", fal: "30", el: "30" };
     if (checking()) return;
     cx.timer.after(300, () => this.handle.focus());
     cx.spawn(async (cx) => {
@@ -184,6 +190,8 @@ export default class Usage extends View {
         else if (RANGES.some((r) => r.id === c)) this.range = c;
         else if (c === "names") this.flipNames();
         else if (c === "dump") await this.dump();
+        else if (c.startsWith("details-") && SERVICES[c.slice(8)]) this.openDetail(c.slice(8), cx);
+        else if (c === "back") this.detail = null;
         cx.notify();
       }
     });
@@ -532,7 +540,73 @@ export default class Usage extends View {
 
   choose(id, cx) { this.range = id; cx.notify(); }
 
+  // ---------------------------------------------------------------- details
+
+  openDetail(kind, cx) {
+    this.detail = kind;
+    const d = this.details[kind];
+    if (!d || d.error || Date.now() - d.at > EVERY) this.fetchDetail(kind, cx);
+    cx.notify();
+  }
+
+  fetchDetail(kind, cx) {
+    if (this.detailBusy[kind]) return;
+    this.detailBusy[kind] = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const data = await loadDetails(kind, { exec, dir: `${appHome()}/mods/ea-sidebar`, tz: this.snap?.tz ?? null });
+      this.details[kind] = data;
+      this.detailBusy[kind] = false;
+      cx.notify();
+    });
+  }
+
+  detailKey(e, cx) {
+    const kind = this.detail;
+    if (e.key === "escape" || e.key === "backspace" || e.key === "left") { cx.stop_propagation(); this.detail = null; cx.notify(); return; }
+    if (e.modifiers?.control || e.modifiers?.alt || e.modifiers?.platform || e.modifiers?.shift) return;
+    const r = SERVICES[kind].ranges[["1", "2", "3"].indexOf(e.key)];
+    if (r) { cx.stop_propagation(); this.detailRange[kind] = r[0]; cx.notify(); return; }
+    if (e.key === "r") { cx.stop_propagation(); this.fetchDetail(kind, cx); }
+  }
+
+  detailHeader(t) {
+    const kind = this.detail, svc = SERVICES[kind], d = this.details[kind];
+    const icon = kind === "or" ? image(`${DIR}/openrouter.svg`).w(18).h(12) : kind === "fal" ? image(`${DIR}/fal.svg`).size(16)
+      : svg(`${DIR}/elevenlabs.svg`).size(16).text_color(t.foreground);
+    const el = h_flex().flex_none().h(HEAD_H).px(PADR).gap(10).items_center().border_b(1).border_color(t.border)
+      .child(div().id("usage-back").px(6).py(3).rounded(4).cursor_pointer().text_size(BODY).text_color(t.muted)
+        .hover((st) => st.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => { cx.stop_propagation(); this.detail = null; cx.notify(); })
+        .child("‹ Agent Usage"))
+      .child(div().text_color(t.dim).child("/"))
+      .child(h_flex().gap(8).items_center().child(icon).child(div().text_size(CARD).font_bold().child(svc.name)))
+      .child(div().flex_1())
+      .child(h_flex().gap(4).items_center().children(svc.ranges.map(([id, label]) => {
+        const on = this.detailRange[kind] === id;
+        return div().id(`detail-range-${id}`).px(9).py(4).rounded(6).text_size(12.5).cursor_pointer()
+          .text_color(on ? t.foreground : t.muted)
+          .when(on, (x) => x.bg(t.selected))
+          .when(!on, (x) => x.hover((st) => st.bg(t.hover).text_color(t.foreground)))
+          .on_click((_e, cx) => { this.detailRange[kind] = id; cx.notify(); })
+          .child(label);
+      })))
+      .child(div().ml(6).text_size(12.5).text_color(t.muted).child(d?.at ? `updated ${ago(d.at, Date.now())}` : this.detailBusy[kind] ? "reading…" : ""))
+      .child(div().id("detail-refresh").p(4).rounded(4).cursor_pointer().text_color(t.muted)
+        .hover((st) => st.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => this.fetchDetail(kind, cx))
+        .child(this.detailBusy[kind] ? svg(SPINNER).size(13).spin(900) : svg(`${DIR}/refresh.svg`).size(13)));
+    if (this.overlay) {
+      el.child(div().id("usage-close").p(4).rounded(4).cursor_pointer().text_color(t.muted)
+        .hover((st) => st.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => { cx.stop_propagation(); closeOverlay(this.overlay); })
+        .child(svg("mods/pane/close.svg").size(14)));
+    }
+    return el;
+  }
+
   key(e, cx) {
+    if (this.detail) { this.detailKey(e, cx); return; }
     if (e.key === "escape") {
       cx.stop_propagation();
       if (this.overlay) closeOverlay(this.overlay);
@@ -737,14 +811,17 @@ export default class Usage extends View {
 
   // ---------------------------------------------------------------- top: the spend cards
 
-  card(t, { id, icon, title, low, sub, pct, color, last }) {
+  card(t, { id, icon, title, low, sub, pct, color, last, open }) {
     return h_flex().id(id).flex_none().gap(12).items_start().py(10).when(!last, (d) => d.border_b(1).border_color(t.border))
+      .when(Boolean(open), (d) => d.cursor_pointer().rounded(6).hover((st) => st.bg(t.hover))
+        .on_click((_e, cx) => { cx.stop_propagation(); this.openDetail(open, cx); }))
       .child(h_flex().w(20).h(20).mt(1).flex_none().items_center().justify_center().child(icon))
       .child(v_flex().flex_1().min_w(0)
         .child(div().text_size(CARD).font_semibold().text_color(low ? t.blocked : t.foreground).truncate().child(title))
         .child(div().mt(2).text_size(SMALL).text_color(t.muted).truncate().child(sub ?? ""))
         .child(div().mt(8).h(6).w_full().rounded(3).bg(t.hover)
-          .when(pct !== null, (d) => d.child(div().h(6).rounded(3).w(`${Math.max(3, Math.min(100, pct))}%`).bg(color)))));
+          .when(pct !== null, (d) => d.child(div().h(6).rounded(3).w(`${Math.max(3, Math.min(100, pct))}%`).bg(color)))))
+      .when(Boolean(open), (d) => d.child(div().flex_none().mt(1).pr(2).text_size(CARD).text_color(t.dim).child("›")));
   }
 
   spend(t) {
@@ -766,7 +843,7 @@ export default class Usage extends View {
       if (other >= 0.01) parts.push(`other ${usd(other)}`);
       c = { title: `OpenRouter has ${usd(or.left)} left.`, low: or.left < 1, sub: parts.join(" · "), pct: or.total > 0 ? (or.used / or.total) * 100 : 100 };
     }
-    col.child(this.card(t, { id: "spend-or", icon: image(`${DIR}/openrouter.svg`).w(20).h(14), color: t.accent, ...c }));
+    col.child(this.card(t, { id: "spend-or", icon: image(`${DIR}/openrouter.svg`).w(20).h(14), color: t.accent, open: "or", ...c }));
     // fal: falCell's balance and this month's spend.
     if (!fal) c = { title: "fal: reading…", sub: "", pct: null };
     else if (fal.missing) c = { title: "fal: no key.", sub: "Add one to the Keychain (service fal).", pct: null };
@@ -776,7 +853,7 @@ export default class Usage extends View {
       const sub = fal.month == null ? "Spend needs a BILLING key." : [`${usd0(fal.month)} spent this month`, ...top].join(" · ");
       c = { title: `fal has ${usd(fal.left)} left.`, low: fal.left < 1, sub, pct: fal.month != null && fal.month + fal.left > 0 ? (fal.month / (fal.month + fal.left)) * 100 : 0 };
     }
-    col.child(this.card(t, { id: "spend-fal", icon: image(`${DIR}/fal.svg`).size(18), color: t.ansi1, ...c }));
+    col.child(this.card(t, { id: "spend-fal", icon: image(`${DIR}/fal.svg`).size(18), color: t.ansi1, open: "fal", ...c }));
     // ElevenLabs: elCell's credits, tier and reset.
     if (!el) c = { title: "ElevenLabs: reading…", sub: "", pct: null };
     else if (el.missing) c = { title: "ElevenLabs: no key.", sub: "Add one to the Keychain (service elevenlabs).", pct: null };
@@ -788,7 +865,7 @@ export default class Usage extends View {
       if (el.over >= 0.01) parts.push(`overage ${usd(el.over)}`);
       c = { title: `ElevenLabs: ${credits(el.left)} credits left.`, low: el.left < el.limit * 0.05, sub: parts.join(" · "), pct: el.limit > 0 ? (el.used / el.limit) * 100 : 100 };
     }
-    col.child(this.card(t, { id: "spend-el", icon: svg(`${DIR}/elevenlabs.svg`).size(18).text_color(t.foreground), color: t.ansi5, last: true, ...c }));
+    col.child(this.card(t, { id: "spend-el", icon: svg(`${DIR}/elevenlabs.svg`).size(18).text_color(t.foreground), color: t.ansi5, last: true, open: "el", ...c }));
     return col;
   }
 
@@ -1128,8 +1205,13 @@ export default class Usage extends View {
     const at = this.attribute();
     const root = v_flex().id("usage").size_full().min_h(0).bg(t.surface).text_color(t.foreground).text_size(BODY)
       .track_focus(this.handle)
-      .on_key_down((e, cx) => this.key(e, cx))
-      .child(this.header(t));
+      .on_key_down((e, cx) => this.key(e, cx));
+    if (this.detail) {
+      const card = this.detail === "or" ? shared("ea.openrouter") : this.detail === "fal" ? shared("ea.fal") : shared("ea.eleven");
+      return root.child(this.detailHeader(t)).child(v_flex().id(`detail-body-${this.detail}`).flex_1().min_h(0).overflow_y_scroll()
+        .child(detailsBody({ t, kind: this.detail, data: this.details[this.detail], range: this.detailRange[this.detail], card })));
+    }
+    root.child(this.header(t));
     const body = v_flex().id("usage-body").flex_1().min_h(0).overflow_y_scroll();
     if (this.failed) {
       body.child(h_flex().flex_none().px(PAD).py(8).gap(12).items_center().border_b(1).border_color(t.border).text_size(BODY)

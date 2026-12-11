@@ -47,7 +47,7 @@ Ask the Herdr agent to add this layout from `github.com/eascendco/herdr-agents`,
 1. Copy `layouts/eascend-agents.json` (and `eascend-agents.svg`) into `~/.config/herdr-app/layouts/` and each `mods/ea-*` folder into `~/.config/herdr-app/mods/`.
 2. Install `git-panel` and `git-diff` from Power Tools, and `roundup-files` (or point the `files-tree` block in the layout at Herdr's shipped `files` mod).
 3. Merge `keys.json` into your Herdr keys for the Cmd+K jump.
-4. Optional: put your OpenRouter, fal and ElevenLabs keys in the macOS Keychain (services `openrouter`, `fal`, `elevenlabs`) or in `~/.config/<service>/key`. The sidebar leaves out any service without a key.
+4. Optional: put your OpenRouter, fal and ElevenLabs keys in the macOS Keychain (services `openrouter`, `fal`, `elevenlabs`) or in `~/.config/<service>/key`. The sidebar leaves out any service without a key. Clicking a service's card in the Agent Usage dialog opens its details (days, top models or voices, recent requests). These take their own read-only keys: an OpenRouter management key (service `openrouter-management`, needed for per-model activity; it can also create keys, and the mod only sends it to GET /api/v1/activity), a fal key that may read request history (`fal-history`), and an ElevenLabs key with usage and History read access.
 5. Run `herdr-app check` on each mod, then switch layouts with Ctrl+Shift+L.
 6. Copy the files in `templates/` into `~/.config/herdr-core/templates/` and edit them for your own projects.
 
