@@ -6,7 +6,13 @@
 // and agent-to-agent messages folded into one grey row. Shows only what came after the agent's
 // Claude process started (startedAt in its session file), so restarting agents clears it.
 //
-// Read-only: it never types, answers or sends anything to an agent. Reads Claude Code's own files
+// Acts only when you press a button (Dec 12): an option on a pinned question types "A: <option>"
+// into that agent with `hc send`, only while it is idle or done; an agent blocked on a Claude Code
+// dialog (permission, question, plan) shows its options, answered with `hc keys` after the screen is
+// read again; an agent working with nothing new in its transcript for 15 minutes (30 inside a
+// subagent) gets a Stuck? card: Interrupt (Esc), Ask for status, Go to, It's fine. Dismiss hides a
+// question for good. These action cards show even when the agent is folded.
+// Reads Claude Code's own files
 // (~/.claude/sessions/<pid>.json and the session transcript, via scan.py from where it last stopped)
 // and runs `hc get` to learn an agent's pid. Summaries come from Haiku through the claude CLI on
 // your subscription (summarize.sh): only for finished replies it shows, oldest first per agent so
@@ -17,7 +23,8 @@
 // Publishes shared("ea.timeline"): { waiting } for the tab bar's badge.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, agents, run, hc, exec, home, appHome, readTextFile, writeTextFile, theme, shared, setShared, window, checking } from "herdr";
+import { spaces, agents, terminals, run, hc, exec, home, appHome, readTextFile, writeTextFile, theme, shared, setShared, window, checking, notify } from "herdr";
+import { parseDialog, typed, keysFor } from "./dialog.js";
 
 const DIR = "mods/ea-timeline";
 const DATA = "data/ea-timeline";
@@ -27,6 +34,11 @@ const GAP = 10 * 60000;   // idle gaps from 10 minutes fold into a squiggle
 const PARALLEL = 2;       // Haiku calls at once
 const OPEN_N = 8, FOLDED_N = 3; // replies read for open questions: open agent, folded agent
 const TIME_W = 40, RAIL_X = 50, TEXT_X = 66;
+const STUCK = 15 * 60000, STUCK_SUB = 30 * 60000; // no transcript change while working
+const STATUS_MSG = "Status check: are you stuck? Reply in one line with where you are.";
+const KIND = { question: "Question", permission: "Permission", plan: "Plan approval" };
+// A question you can answer with Yes or No.
+const yesNo = (q) => /^(should|shall|want|do you want|would you like|can|could|ok to|okay to|is it ok|are you ok|go ahead)\b/i.test(String(q ?? "").trim());
 
 const pad2 = (n) => String(n).padStart(2, "0");
 const clock = (ms) => { const d = new Date(ms); return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`; };
@@ -83,7 +95,12 @@ export default class Timeline extends View {
     this.expanded = new Set();
     this.more = {};
     this.summaries = true;
+    this.dialogs = {};  // address -> { dialog, kind, msg, at } for agents blocked on a dialog
+    this.sending = new Set();
+    this.sent = {};     // question id -> { text, at }
+    this.okStuck = {};  // address -> transcript mtime you said is fine
     try { this.folded = JSON.parse(localStorage.getItem("folded") ?? "{}"); } catch { this.folded = {}; }
+    try { this.dismissed = new Set(JSON.parse(localStorage.getItem("dismissed") ?? "[]")); } catch { this.dismissed = new Set(); }
     if (checking()) return;
     cx.spawn(async (cx) => {
       try {
@@ -125,6 +142,8 @@ export default class Timeline extends View {
     cx.spawn(async (cx) => {
       try {
         for (const a of this.list()) await this.read(a).catch(() => null);
+        await this.readDialogs().catch(() => null);
+        this.publish();
         this.plan(cx);
       } finally { this.busy = false; cx.notify(); }
     });
@@ -163,6 +182,100 @@ export default class Timeline extends View {
     const since = Number(s.startedAt) || 0;
     const events = since ? (got.events ?? []).filter((e) => e.at >= since) : (got.events ?? []);
     this.data[a.address] = { sid: id, ...got, events, title: events.length ? got.title : null };
+  }
+
+  // The dialog on screen for each agent blocked on one (permission, question, plan approval).
+  async readDialogs() {
+    const reports = new Map(terminals().map((k) => [k.address, k.report]));
+    const next = {};
+    for (const a of this.list().filter((x) => x.status === "blocked")) {
+      const r = await hc(["read", a.address]).catch(() => null);
+      const rep = reports.get(a.address) ?? {};
+      const old = this.dialogs[a.address];
+      next[a.address] = { dialog: r?.code === 0 ? parseDialog(r.stdout) : null, kind: rep.kind ?? null, msg: rep.msg ?? null, at: old?.at ?? Date.now() };
+    }
+    this.dialogs = next;
+  }
+
+  // ---- actions (only on a button press) ----
+
+  // Answer a blocked dialog with option i, after checking the screen still shows the same one.
+  answerDialog(a, i, cx) {
+    const seen = this.dialogs[a.address]?.dialog;
+    if (!seen || this.sending.has(a.address)) return;
+    this.sending.add(a.address);
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const r = await hc(["read", a.address]);
+        const now = r.code === 0 ? parseDialog(r.stdout) : null;
+        if (!now || now.sig !== seen.sig) {
+          notify({ title: "That prompt changed", body: `${this.nameOf(a)}: look again before answering.`, level: "warning" });
+          return;
+        }
+        const k = await hc(["keys", a.address, ...keysFor(now, i)]);
+        if (k.code !== 0) notify({ title: "Couldn't answer", body: (k.stderr || k.stdout || "").slice(0, 200), level: "error" });
+        else delete this.dialogs[a.address];
+      } finally {
+        this.sending.delete(a.address);
+        cx.timer.after(1000, (cx) => this.refresh(cx));
+        cx.notify();
+      }
+    });
+  }
+
+  // Type a message into an agent and press Enter. For answers (q set): only while the agent is idle
+  // or done and the question is still its newest reply's or still open.
+  say(a, text, q, cx) {
+    if (this.sending.has(a.address)) return;
+    const live = agents().find((x) => x.address === a.address) ?? a;
+    if (q && !["idle", "done"].includes(live.status)) {
+      notify({ title: `${this.nameOf(a)} is ${live.status}`, body: "Nothing sent. Answer in its terminal, or wait until it stops.", level: "warning" });
+      return;
+    }
+    this.sending.add(a.address);
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const r = await hc(["send", a.address, text]);
+        if (r.code !== 0) notify({ title: "Couldn't send", body: (r.stderr || r.stdout || "").slice(0, 200), level: "error" });
+        else if (q) this.sent[q.id] = { text, at: Date.now() };
+        else notify({ title: `Sent to ${this.nameOf(a)}`, body: cut(text, 120), level: "info" });
+      } finally {
+        this.sending.delete(a.address);
+        cx.timer.after(1500, (cx) => this.refresh(cx));
+        cx.notify();
+      }
+    });
+  }
+
+  interrupt(a, cx) {
+    cx.spawn(async (cx) => {
+      const r = await hc(["keys", a.address, "esc"]).catch(() => ({ code: 1, stderr: "hc failed" }));
+      if (r.code !== 0) notify({ title: "Couldn't interrupt", body: (r.stderr || r.stdout || "").slice(0, 200), level: "error" });
+      cx.timer.after(1500, (cx) => this.refresh(cx));
+    });
+  }
+
+  dismiss(q, cx) {
+    this.dismissed.add(q.id);
+    localStorage.setItem("dismissed", JSON.stringify([...this.dismissed].slice(-300)));
+    this.publish();
+    cx.notify();
+  }
+
+  // Working with nothing new in its transcript for a while (longer inside a subagent).
+  stuck(a) {
+    const d = this.data[a.address];
+    if (a.status !== "working" || !d?.mtime) return null;
+    const idle = Date.now() - d.mtime;
+    const sub = /^(Agent|Task)$/.test(d.last?.tool ?? "");
+    if (idle < (sub ? STUCK_SUB : STUCK) || this.okStuck[a.address] === d.mtime) return null;
+    return { idle, since: d.mtime, last: d.last };
+  }
+
+  needs(a) {
+    return (a.status === "blocked" ? 1 : 0) + (this.stuck(a) ? 1 : 0) + this.waitingFor(a).length;
   }
 
   // A reply is finished once something came after it, or its agent stopped working.
@@ -268,11 +381,11 @@ export default class Timeline extends View {
   }
 
   // Open questions for an agent, oldest first.
-  waitingFor(a) { return this.walk(this.data[a.address]?.events ?? [], this.windowN(a)).open; }
+  waitingFor(a) { return this.walk(this.data[a.address]?.events ?? [], this.windowN(a)).open.filter((q) => !this.dismissed.has(q.id)); }
 
   publish() {
     let n = 0;
-    for (const a of this.list()) if (this.waitingFor(a).length) n++;
+    for (const a of this.list()) if (this.needs(a)) n++;
     const was = shared("ea.timeline")?.waiting ?? 0;
     if (n !== was) setShared("ea.timeline", { waiting: n });
   }
@@ -306,32 +419,105 @@ export default class Timeline extends View {
 
   // ---- rendering ----
 
+  // Every open question (newest first, up to three) gets its own card with its buttons.
   pinned(a, t) {
-    const open = this.waitingFor(a);
-    if (!open.length) return null;
-    const q = open[open.length - 1];
+    return this.waitingFor(a).slice(-3).reverse().map((q) => this.qCard(a, q, t));
+  }
+
+  qCard(a, q, t) {
     const rec = String(q.recommended ?? "").slice(0, 1).toUpperCase();
     const name = this.nameOf(a);
+    const busy = this.sending.has(a.address);
+    const sent = this.sent[q.id];
+    // An option is a button: it types "A: <option>" into the agent.
     const opt = (o, i) => {
       const k = /^([A-Z])\s*[:.)]/.exec(o)?.[1] ?? String.fromCharCode(65 + i);
+      const label = o.replace(/^[A-Z]\s*[:.)]\s*/, "");
       const on = k === rec;
-      return h_flex().gap(8).items_center().px(9).py(6).rounded(7).bg(t.surface).border(1).border_color(on ? t.accent + "99" : t.border)
+      return h_flex().id(`opt-${a.address}-${safeId(q.id)}-${i}`).gap(8).items_center().px(9).py(6).rounded(7).cursor_pointer()
+        .bg(on ? t.selected ?? t.surface : t.surface).border(1).border_color(on ? t.accent + "99" : t.border)
+        .hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => this.say(a, `${k}: ${label}`, q, cx))
         .child(div().flex_none().w(12).text_size(12).font_semibold().text_color(t.foreground).child(k))
-        .child(div().flex_1().min_w(0).whitespace_normal().text_size(12).text_color(on ? t.foreground : t.muted).child(o.replace(/^[A-Z]\s*[:.)]\s*/, "")))
-        .when(on, (el) => el.child(div().flex_none().px(6).rounded(6).border(1).border_color(t.accent + "66").text_size(10.5).text_color(t.accent).child("Recommended")));
+        .child(div().flex_1().min_w(0).whitespace_normal().text_size(12).text_color(on ? t.foreground : t.muted).child(label))
+        .when(on, (el) => el.child(div().flex_none().px(6).rounded(6).border(1).border_color(t.accent + "66").text_size(10.5).text_color(t.accent).child("Recommended")))
+        .child(div().flex_none().text_size(10.5).text_color(t.dim).child("Send ↵"));
     };
+    const opts = (q.options ?? []).slice(0, 4);
+    const yn = !opts.length && yesNo(q.question);
+    const btn = (id, label, onClick, strong) => div().id(id).flex_none().px(9).py(3).rounded(6).border(1).cursor_pointer()
+      .border_color(strong ? t.accent + "99" : t.border).bg(strong ? t.selected ?? t.surface : t.surface)
+      .text_size(11.5).text_color(strong ? t.foreground : t.muted)
+      .hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(onClick).child(label);
     return v_flex().gap(6).px(12).py(10).rounded(10).border(1).border_color(t.blocked + "77").bg(t.blocked + "14")
       .child(h_flex().gap(8).items_center().text_size(11.5)
         .child(div().flex_none().font_semibold().text_color(t.blocked).child("Waiting on you"))
         .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`asked ${this.when(q.at)}`))
         .when(Boolean(q.due), (el) => el.child(div().flex_none().max_w(160).truncate().text_color(t.ansi3 ?? t.muted).child(`due ${q.due}`))))
       .child(div().whitespace_normal().text_size(13).text_color(t.foreground).child(q.question))
-      .children((q.options ?? []).slice(0, 4).map(opt))
-      .children(open.slice(0, -1).reverse().slice(0, 3).map((o) => h_flex().gap(8).items_start().pt(2)
-        .child(div().flex_none().text_size(11).text_color(t.dim).child(this.when(o.at)))
-        .child(div().flex_1().min_w(0).whitespace_normal().text_size(12).text_color(t.muted).child(`Also open: ${o.question}`))))
-      .child(h_flex().pt(2).child(div().id(`go-${a.address}`).px(8).py(3).rounded(6).border(1).border_color(t.border).text_size(11.5).text_color(t.muted).cursor_pointer()
-        .hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(() => this.go(a)).child(`Go to ${name}`)));
+      .when(!sent, (el) => el.children(opts.map(opt)))
+      .when(Boolean(sent), (el) => el.child(div().text_size(12).text_color(t.working).child(`✓ Sent to ${name}: "${cut(sent.text, 80)}" · ${clock(sent.at)}`)))
+      .child(h_flex().pt(2).gap(6).flex_wrap()
+        .when(yn && !sent, (el) => el.child(btn(`yes-${a.address}-${safeId(q.id)}`, "Yes", (_e, cx) => this.say(a, "Yes", q, cx), true))
+          .child(btn(`no-${a.address}-${safeId(q.id)}`, "No", (_e, cx) => this.say(a, "No", q, cx))))
+        .child(btn(`go-${a.address}-${safeId(q.id)}`, opts.length || yn ? "Reply in terminal" : `Go to ${name}`, () => this.go(a)))
+        .child(btn(`dis-${safeId(q.id)}`, "Dismiss", (_e, cx) => this.dismiss(q, cx)))
+        .when(busy, (el) => el.child(div().text_size(11).text_color(t.dim).child("Sending…"))));
+  }
+
+  // An agent blocked on a Claude Code dialog: its options as buttons.
+  dialogCard(a, t) {
+    if (a.status !== "blocked") return null;
+    const q = this.dialogs[a.address];
+    const d = q?.dialog;
+    const name = this.nameOf(a);
+    const busy = this.sending.has(a.address);
+    const choices = d ? d.options.map((o, i) => ({ ...o, i })).filter((o) => !typed(o.label)) : [];
+    const text = d?.question?.length ? d.question : [q?.msg ?? "Waiting for you in the terminal."];
+    const opt = (o, n) => h_flex().id(`dlg-${a.address}-${o.i}`).gap(8).items_center().px(9).py(6).rounded(7).cursor_pointer()
+      .bg(n === 0 ? t.selected ?? t.surface : t.surface).border(1).border_color(n === 0 ? t.accent + "99" : t.border)
+      .hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => this.answerDialog(a, o.i, cx))
+      .child(div().flex_none().w(12).text_size(12).font_semibold().text_color(t.foreground).child(String(o.i + 1)))
+      .child(v_flex().flex_1().min_w(0)
+        .child(div().whitespace_normal().text_size(12).text_color(t.foreground).child(o.label))
+        .when(Boolean(o.desc), (el) => el.child(div().truncate().text_size(10.5).text_color(t.dim).child(o.desc))))
+      .child(div().flex_none().text_size(10.5).text_color(t.dim).child("Send ↵"));
+    return v_flex().gap(6).px(12).py(10).rounded(10).border(1).border_color(t.blocked + "77").bg(t.blocked + "14")
+      .child(h_flex().gap(8).items_center().text_size(11.5)
+        .child(div().flex_none().font_semibold().text_color(t.blocked).child(KIND[q?.kind] ?? "Needs you"))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(q?.at ? `since ${clock(q.at)}` : "")))
+      .child(v_flex().max_h(90).overflow_hidden().gap(1).children(text.map((l) =>
+        div().whitespace_normal().line_height(1.4).text_size(12.5).text_color(t.foreground).child(l))))
+      .children(choices.map(opt))
+      .child(h_flex().pt(2).gap(6)
+        .child(div().id(`dlg-go-${a.address}`).px(9).py(3).rounded(6).border(1).border_color(t.border).bg(t.surface).cursor_pointer()
+          .text_size(11.5).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(() => this.go(a))
+          .child(d && choices.length < d.options.length ? "Type an answer in the terminal" : `Go to ${name}`))
+        .when(busy, (el) => el.child(div().text_size(11).text_color(t.dim).child("Answering…"))));
+  }
+
+  // Working, but nothing new in its transcript for a while.
+  stuckCard(a, t) {
+    const s = this.stuck(a);
+    if (!s) return null;
+    const name = this.nameOf(a);
+    const amber = t.ansi3 ?? "#e0a84e";
+    const btn = (id, label, onClick, warn) => div().id(id).flex_none().px(9).py(3).rounded(6).border(1).cursor_pointer()
+      .border_color(warn ? amber + "88" : t.border).bg(t.surface).text_size(11.5).text_color(warn ? amber : t.muted)
+      .hover((x) => x.bg(t.hover)).on_click(onClick).child(label);
+    return v_flex().gap(6).px(12).py(10).rounded(10).border(1).border_color(amber + "77").bg(amber + "12")
+      .child(h_flex().gap(8).items_center().text_size(11.5)
+        .child(div().flex_none().font_semibold().text_color(amber).child("Stuck?"))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`no progress for ${dur(s.idle)}`)))
+      .child(div().text_size(12).text_color(t.muted).child(`Working, but nothing new in its log since ${clock(s.since)}.${s.last ? " Last step:" : ""}`))
+      .when(Boolean(s.last), (el) => el.child(div().px(8).py(5).rounded(6).bg(t.surface).border(1).border_color(t.border)
+        .truncate().font_family("Geist Mono").text_size(11.5).text_color(t.muted).child(`${s.last.tool} · ${s.last.detail || "(no detail)"}`)))
+      .child(h_flex().pt(2).gap(6).flex_wrap()
+        .child(btn(`int-${a.address}`, "Interrupt (Esc)", (_e, cx) => this.interrupt(a, cx), true))
+        .child(btn(`ask-${a.address}`, "Ask for status", (_e, cx) => this.say(a, STATUS_MSG, null, cx)))
+        .child(btn(`sgo-${a.address}`, `Go to ${name}`, () => this.go(a)))
+        .child(btn(`ok-${a.address}`, "It's fine", (_e, cx) => { this.okStuck[a.address] = s.since; this.publish(); cx.notify(); })));
   }
   when(ms) { return dayKey(ms) === dayKey(Date.now()) ? clock(ms) : `${dayLabel(ms)} ${clock(ms)}`; }
 
@@ -487,7 +673,7 @@ export default class Timeline extends View {
     const d = this.data[a.address] ?? { events: [] };
     const ev = d.events ?? [];
     const folded = this.isFolded(a);
-    const waiting = this.waitingFor(a).length;
+    const waiting = this.needs(a);
     const lastReply = [...ev].reverse().find((e) => e.kind === "reply");
     const s = lastReply ? this.sum(lastReply) : null;
     const one = lastReply ? (s ? lead(s.summary, this.nameOf(a)) : cut(plain(lastReply.text), 160)) : "No reply yet this session.";
@@ -500,11 +686,15 @@ export default class Timeline extends View {
       .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(st))
       .when(waiting > 0, (el) => el.child(div().flex_none().px(7).rounded(8).bg(t.blocked).text_size(10.5).font_semibold().text_color("#ffffff").child(`${waiting} waiting`)));
     const block = v_flex().w_full().border_b(1).border_color(t.border).child(head);
-    if (folded) return block.child(div().px(12).pl(39).pb(9).mt(-3).truncate().text_size(11.5).text_color(t.dim).child(one));
-    const pin = this.pinned(a, t);
+    // Cards that need you show even when the agent is folded.
+    const acts = [this.dialogCard(a, t), this.stuckCard(a, t), ...this.pinned(a, t)].filter(Boolean);
+    if (folded) {
+      return acts.length ? block.child(v_flex().gap(8).px(10).pb(10).children(acts))
+        : block.child(div().px(12).pl(39).pb(9).mt(-3).truncate().text_size(11.5).text_color(t.dim).child(one));
+    }
     const card = this.card(a, d, t);
     return block.child(v_flex().gap(10).px(10).pb(12)
-      .when(Boolean(pin), (el) => el.child(pin))
+      .children(acts)
       .when(Boolean(card), (el) => el.child(card))
       .child(this.track(a, d, t, cx)));
   }

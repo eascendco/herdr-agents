@@ -2,7 +2,8 @@
 # Keeps its state (byte offset, the open turn, the last 300 events) in a JSON file per session.
 # Events: you (what you typed), in (an hc message from another agent), out (an `hc send` this
 # agent ran), reply (the agent's text for one turn, with images it opened or took, pages it
-# linked and commits it named). Reads only; runs `git show -s` to check a named commit.
+# linked and commits it named). Also reports the last tool step and the transcript's change time
+# (for the Stuck? card). Reads only; runs `git show -s` to check a named commit.
 # usage: python3 -I scan.py <transcript> <state.json> <cwd>
 import json, os, re, subprocess, sys
 from datetime import datetime
@@ -151,6 +152,8 @@ for raw in data[:end].split(b"\n"):
                 r["at"] = at
         elif b.get("type") == "tool_use":
             i = b.get("input") or {}
+            detail = str(i.get("command") or i.get("file_path") or i.get("description") or i.get("pattern") or i.get("url") or i.get("prompt") or "").strip().split("\n")[0]
+            st["last"] = {"tool": b.get("name") or "tool", "detail": detail[:160], "at": at}
             found = []
             if b.get("name") == "Read" and IMG.search(i.get("file_path") or ""):
                 found.append(i["file_path"])
@@ -190,4 +193,4 @@ tmp = state_path + ".tmp"
 with open(tmp, "w") as f:
     json.dump(st, f)
 os.replace(tmp, state_path)
-print(json.dumps({"title": st["title"], "events": events[-200:], "open": bool(turn and turn.get("reply") is not None)}))
+print(json.dumps({"title": st["title"], "events": events[-200:], "open": bool(turn and turn.get("reply") is not None), "last": st.get("last"), "mtime": int(os.path.getmtime(path) * 1000)}))
