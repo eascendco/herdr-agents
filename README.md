@@ -26,6 +26,10 @@ The Agent Usage dialog (click the usage card or the status bar): where Claude's 
 </tr>
 </table>
 
+The Timeline panel: the api agent is waiting on a question, so its options show as buttons. Click one and Herdr answers in the agent's terminal.
+
+<img src="screenshots/timeline.png" alt="Timeline panel" width="480">
+
 Numbers in these shots are from a demo setup, not a real account.
 
 ## Requirements
